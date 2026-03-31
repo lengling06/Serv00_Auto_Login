@@ -9,58 +9,97 @@ async function delayTime(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+function getAccounts() {
+  const accountsJson = process.env.ACCOUNTS_JSON?.trim() || fs.readFileSync('accounts.json', 'utf-8');
+  return JSON.parse(accountsJson);
+}
+
+function getDebugPrefix(username) {
+  return `debug-${String(username).replace(/[^\w.-]+/g, '_')}`;
+}
+
+async function saveDebugArtifacts(page, username) {
+  const prefix = getDebugPrefix(username);
+
+  try {
+    fs.writeFileSync(`${prefix}.html`, await page.content(), 'utf-8');
+  } catch (error) {
+    console.error(`保存 ${username} 的调试 HTML 失败: ${error.message}`);
+  }
+
+  try {
+    await page.screenshot({ path: `${prefix}.png`, fullPage: true });
+  } catch (error) {
+    console.error(`保存 ${username} 的调试截图失败: ${error.message}`);
+  }
+}
+
 (async () => {
-  const accountsJson = fs.readFileSync('accounts.json', 'utf-8');
-  const accounts = JSON.parse(accountsJson);
+  const accounts = getAccounts();
+  const primarySubmitSelector = 'form[data-login-form] button[type="submit"]';
+  const fallbackSubmitSelector = 'form[action="/login/"] button[type="submit"]';
 
   for (const account of accounts) {
     const { username, password, panelnum } = account;
 
-    // ✅ 关键修改：无头模式 & 关闭 sandbox
     const browser = await puppeteer.launch({
-      headless: 'new',  
+      headless: 'new',
       args: ['--no-sandbox', '--disable-setuid-sandbox']
     });
 
     const page = await browser.newPage();
-    let url = `https://panel${panelnum}.serv00.com/login/?next=/`;
+    page.setDefaultTimeout(15000);
+    const url = `https://panel${panelnum}.serv00.com/login/?next=/`;
 
     try {
-      await page.goto(url);
+      await page.goto(url, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#id_username', { visible: true });
+      await page.waitForSelector('#id_password', { visible: true });
 
-      // 清空并输入用户名
-      const usernameInput = await page.$('#id_username');
-      if (usernameInput) {
-        await usernameInput.click({ clickCount: 3 });
-        await usernameInput.press('Backspace');
-      }
+      await page.$eval('#id_username', input => { input.value = ''; });
+      await page.$eval('#id_password', input => { input.value = ''; });
       await page.type('#id_username', username);
       await page.type('#id_password', password);
 
-      // 点击登录按钮
-      const loginButton = await page.$('#submit');
-      if (loginButton) {
-        await loginButton.click();
-      } else {
-        throw new Error('无法找到登录按钮');
+      let loginButton = await page.$(primarySubmitSelector);
+      if (!loginButton) {
+        loginButton = await page.$(fallbackSubmitSelector);
+      }
+      if (!loginButton) {
+        throw new Error(`无法找到登录按钮，当前 URL: ${page.url()}`);
       }
 
-      await page.waitForNavigation();
+      await Promise.all([
+        page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => null),
+        loginButton.click()
+      ]);
+      await delayTime(1000);
 
-      // 判断是否成功登录
-      const isLoggedIn = await page.evaluate(() => {
-        return document.querySelector('a[href="/logout/"]') !== null;
+      const loginState = await page.evaluate(() => {
+        const errorText = Array
+          .from(document.querySelectorAll('.alert, .errorlist, .error, [role="alert"]'))
+          .map(node => node.textContent.trim())
+          .filter(Boolean)
+          .join(' | ');
+
+        return {
+          hasLogoutLink: document.querySelector('a[href="/logout/"], a[href*="/logout"]') !== null,
+          errorText,
+          currentUrl: window.location.href
+        };
       });
 
-      if (isLoggedIn) {
+      if (loginState.hasLogoutLink) {
         const nowUtc = formatToISO(new Date());
         const nowBeijing = formatToISO(new Date(new Date().getTime() + 8 * 60 * 60 * 1000));
         console.log(`账号 ${username} 于北京时间 ${nowBeijing}（UTC时间 ${nowUtc}）登录成功！`);
       } else {
-        console.error(`账号 ${username} 登录失败，请检查账号和密码。`);
+        await saveDebugArtifacts(page, username);
+        console.error(`账号 ${username} 登录失败，请检查账号和密码。当前 URL: ${loginState.currentUrl}${loginState.errorText ? `，页面提示: ${loginState.errorText}` : ''}`);
       }
     } catch (error) {
-      console.error(`账号 ${username} 登录时出现错误: ${error}`);
+      await saveDebugArtifacts(page, username);
+      console.error(`账号 ${username} 登录时出现错误: ${error.message}，当前 URL: ${page.url()}`);
     } finally {
       await page.close();
       await browser.close();
