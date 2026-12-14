@@ -3,8 +3,7 @@ const { Client } = require('ssh2');
 
 const CONNECT_TIMEOUT_MS = 20000;
 const OVERALL_TIMEOUT_MS = 30000;
-const TELEGRAM_TIMEOUT_MS = 15000;
-const TELEGRAM_MAX_LENGTH = 4000;
+const NOTIFY_TIMEOUT_MS = 15000;
 
 function formatToISO(date) {
   return date.toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, '');
@@ -16,13 +15,6 @@ function getBeijingTimeString(date = new Date()) {
 
 function delayTime(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-function escapeHtml(text) {
-  return String(text)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
 }
 
 function getAccounts() {
@@ -207,70 +199,77 @@ function loginViaSSH(account) {
   });
 }
 
-async function sendTelegramNotification(messageHtml) {
-  const token = process.env.TG_BOT_TOKEN?.trim();
-  const chatId = process.env.TG_CHAT_ID?.trim();
+function resolveServerChanEndpoint(sendKey) {
+  if (/^https?:\/\//i.test(sendKey)) {
+    return sendKey;
+  }
 
-  if (!token || !chatId) {
-    console.log('未配置 TG_BOT_TOKEN 或 TG_CHAT_ID，跳过 Telegram 通知。');
+  const sc3Match = sendKey.match(/^sctp(\d+)t/i);
+  if (sc3Match) {
+    return `https://${sc3Match[1]}.push.ft07.com/send/${sendKey}.send`;
+  }
+
+  const maxMatch = sendKey.match(/^scx-(\d+)-/i);
+  if (maxMatch) {
+    return `https://${maxMatch[1]}.max.ft07.com/${sendKey}.send`;
+  }
+
+  return `https://sctapi.ftqq.com/${sendKey}.send`;
+}
+
+async function sendServerChanNotification(title, desp) {
+  const sendKey = (process.env.SERVERCHAN_SENDKEY || process.env.SENDKEY || '').trim();
+  if (!sendKey) {
+    console.log('未配置 SERVERCHAN_SENDKEY，跳过 Server酱 通知。');
     return;
   }
 
-  const apiBase = (process.env.TG_API_BASE?.trim() || 'https://api.telegram.org').replace(/\/+$/, '');
-  const endpoint = `${apiBase}/bot${token}/sendMessage`;
-  const text = messageHtml.length > TELEGRAM_MAX_LENGTH
-    ? `${messageHtml.slice(0, TELEGRAM_MAX_LENGTH - 20)}\n...（内容过长已截断）`
-    : messageHtml;
+  const endpoint = resolveServerChanEndpoint(sendKey);
 
   try {
     const response = await fetch(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text,
-        parse_mode: 'HTML',
-        disable_web_page_preview: true
-      }),
-      signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS)
+      headers: { 'Content-Type': 'application/json;charset=utf-8' },
+      body: JSON.stringify({ title, desp }),
+      signal: AbortSignal.timeout(NOTIFY_TIMEOUT_MS)
     });
 
     const body = await response.json().catch(() => null);
-    if (!response.ok || !body?.ok) {
-      const reason = body?.description || `HTTP ${response.status}`;
-      console.error(`Telegram 通知发送失败: ${reason}`);
+    if (!response.ok || body?.code !== 0) {
+      const reason = body?.message || body?.info || `HTTP ${response.status}`;
+      console.error(`Server酱 通知发送失败: ${reason}`);
       return;
     }
 
-    console.log('Telegram 通知发送成功！');
+    console.log('Server酱 通知发送成功！');
   } catch (error) {
-    console.error(`Telegram 通知发送异常: ${error.message}`);
+    console.error(`Server酱 通知发送异常: ${error.message}`);
   }
 }
 
-function buildTelegramReport(results, successCount, failCount) {
+function buildServerChanReport(results, successCount, failCount) {
   const total = results.length;
-  const header = failCount === 0
-    ? `✅ <b>Serv00 自动登录成功（${successCount}/${total}）</b>`
-    : `❌ <b>Serv00 自动登录异常（成功 ${successCount} / 失败 ${failCount}）</b>`;
+  const title = failCount === 0
+    ? `Serv00 自动登录成功 (${successCount}/${total})`
+    : `Serv00 自动登录异常 (成功${successCount}/失败${failCount})`;
 
   const lines = [
-    header,
-    `时间（北京）：<code>${escapeHtml(getBeijingTimeString())}</code>`,
+    `**执行时间（北京）**：\`${getBeijingTimeString()}\``,
+    '',
+    `**统计**：共 ${total} 个账号，成功 ${successCount} 个，失败 ${failCount} 个`,
     ''
   ];
 
   results.forEach((item, index) => {
     const icon = item.ok ? '✅' : '❌';
-    const base = `${index + 1}. ${icon} <b>${escapeHtml(item.username)}</b> (<code>${escapeHtml(item.host)}</code>)`;
     if (item.ok) {
-      lines.push(base);
+      lines.push(`${index + 1}. ${icon} **${item.username}** (\`${item.host}\`)`);
     } else {
-      lines.push(`${base}\n   ↳ ${escapeHtml(item.error)}`);
+      lines.push(`${index + 1}. ${icon} **${item.username}** (\`${item.host}\`) — ${item.error}`);
     }
   });
 
-  return lines.join('\n');
+  return { title, desp: lines.join('\n') };
 }
 
 (async () => {
@@ -279,8 +278,9 @@ function buildTelegramReport(results, successCount, failCount) {
     accounts = getAccounts();
   } catch (error) {
     console.error(`读取账号配置失败: ${error.message}`);
-    await sendTelegramNotification(
-      `❌ <b>Serv00 自动登录失败</b>\n时间（北京）：<code>${escapeHtml(getBeijingTimeString())}</code>\n原因：读取账号配置失败（${escapeHtml(error.message)}）`
+    await sendServerChanNotification(
+      'Serv00 自动登录失败',
+      `**执行时间（北京）**：\`${getBeijingTimeString()}\`\n\n读取账号配置失败：${error.message}`
     );
     process.exitCode = 1;
     return;
@@ -325,7 +325,8 @@ function buildTelegramReport(results, successCount, failCount) {
 
   console.log(`所有账号处理完成！成功: ${successCount}，失败: ${failCount}`);
 
-  await sendTelegramNotification(buildTelegramReport(results, successCount, failCount));
+  const report = buildServerChanReport(results, successCount, failCount);
+  await sendServerChanNotification(report.title, report.desp);
 
   if (failCount > 0) {
     process.exitCode = 1;

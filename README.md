@@ -1,6 +1,6 @@
 # Serv00 - SSH 自动登录保活脚本
 
-通过 SSH 定期连接 Serv00 服务器完成登录保活，不依赖 DevilWEB 网页前端结构，也不需要下载 Puppeteer / Chromium，更快更稳定，并支持通过 Telegram Bot 推送每次运行的汇总结果。
+通过 SSH 定期连接 Serv00 服务器完成登录保活，不依赖 DevilWEB 网页前端结构，也不需要下载 Puppeteer / Chromium，更快更稳定，并支持通过 **Server酱** 推送每次运行的汇总结果。
 
 ## 使用方法
 
@@ -19,11 +19,10 @@
 > - 也支持可选字段 `host`（自定义服务器地址）、`port`（默认 `22`）、`privateKey` 与 `passphrase`（若账号开启了 2FA，请改用 SSH 私钥）。
 > - 默认每月的 1 号和 15 号自动运行一次，也可以在 Actions 页面手动触发。若有任意账号登录失败，工作流会自动标红以提醒排查。
 
-### 2. 配置 Telegram 通知（可选）
-在同一个 `Secrets and variables` → `Actions` 页面添加以下两个 Secret，即可在每次运行结束后收到成功/失败汇总通知（未配置时自动跳过）：
+### 2. 配置 Server酱 通知（可选）
+在同一个 `Secrets and variables` → `Actions` 页面添加以下 Secret，即可在每次运行结束后收到成功/失败汇总通知（未配置时自动跳过）：
 
-- `TG_BOT_TOKEN`：在 `@BotFather` 创建机器人获得的 Token
-- `TG_CHAT_ID`：接收通知的聊天 ID（先给机器人发送 `/start`，再通过 `getUpdates` 或 `@userinfobot` 获取）
+- `SERVERCHAN_SENDKEY`：填入你的 Server酱 SendKey（自动兼容 Server酱 Turbo 的 `SCT...`、Server酱³ 的 `sctp...`、Server酱 Max 的 `scx-...`，也支持直接填完整推送 URL）
 
 ## 本地测试
 
