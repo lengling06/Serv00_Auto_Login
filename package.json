@@ -1,0 +1,12 @@
+{
+  "name": "serv00-auto-login",
+  "version": "2.0.0",
+  "description": "Serv00 SSH auto-login keep-alive script",
+  "main": "login.js",
+  "scripts": {
+    "start": "node login.js"
+  },
+  "dependencies": {
+    "ssh2": "^1.16.0"
+  }
+}

@@ -1,113 +1,246 @@
 const fs = require('fs');
-const puppeteer = require('puppeteer');
+const { Client } = require('ssh2');
+
+const CONNECT_TIMEOUT_MS = 20000;
+const OVERALL_TIMEOUT_MS = 30000;
 
 function formatToISO(date) {
-  return date.toISOString().replace('T', ' ').replace('Z', '').replace(/\.\d{3}Z/, '');
+  return date.toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, '');
 }
 
-async function delayTime(ms) {
+function delayTime(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 function getAccounts() {
   const accountsJson = process.env.ACCOUNTS_JSON?.trim() || fs.readFileSync('accounts.json', 'utf-8');
-  return JSON.parse(accountsJson);
-}
+  const accounts = JSON.parse(accountsJson);
 
-function getDebugPrefix(username) {
-  return `debug-${String(username).replace(/[^\w.-]+/g, '_')}`;
-}
-
-async function saveDebugArtifacts(page, username) {
-  const prefix = getDebugPrefix(username);
-
-  try {
-    fs.writeFileSync(`${prefix}.html`, await page.content(), 'utf-8');
-  } catch (error) {
-    console.error(`保存 ${username} 的调试 HTML 失败: ${error.message}`);
+  if (!Array.isArray(accounts)) {
+    throw new Error('ACCOUNTS_JSON 必须是 JSON 数组');
   }
 
-  try {
-    await page.screenshot({ path: `${prefix}.png`, fullPage: true });
-  } catch (error) {
-    console.error(`保存 ${username} 的调试截图失败: ${error.message}`);
+  return accounts;
+}
+
+function resolveHost(account) {
+  if (account.host && String(account.host).trim()) {
+    return String(account.host).trim();
   }
+  if (account.panelnum !== undefined && account.panelnum !== null && String(account.panelnum).trim() !== '') {
+    return `s${String(account.panelnum).trim()}.serv00.com`;
+  }
+  throw new Error('缺少 host 或 panelnum 配置');
+}
+
+function loginViaSSH(account) {
+  const username = String(account.username || '').trim();
+  if (!username) {
+    return Promise.reject(new Error('缺少 username 配置'));
+  }
+
+  let host;
+  try {
+    host = resolveHost(account);
+  } catch (err) {
+    return Promise.reject(err);
+  }
+
+  const port = Number(account.port) || 22;
+
+  return new Promise((resolve, reject) => {
+    const conn = new Client();
+    let settled = false;
+    let passwordAttempts = 0;
+    let authHint = '';
+    let bannerText = '';
+
+    const finishSuccess = result => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      conn.end();
+      resolve(result);
+    };
+
+    const finishError = err => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      conn.end();
+      const baseMsg = authHint || err?.message || String(err);
+      const extraBanner = bannerText ? ` | 服务器提示: ${bannerText}` : '';
+      reject(new Error(`${baseMsg}${extraBanner}`));
+    };
+
+    const timer = setTimeout(() => {
+      finishError(new Error(`连接或执行超时 (${OVERALL_TIMEOUT_MS}ms)`));
+    }, OVERALL_TIMEOUT_MS);
+
+    conn.on('banner', message => {
+      const cleaned = String(message || '').trim().replace(/\s+/g, ' ');
+      if (cleaned) {
+        bannerText = cleaned;
+      }
+    });
+
+    conn.on('keyboard-interactive', (_name, _instructions, _lang, prompts, finish) => {
+      if (!prompts || prompts.length === 0) {
+        finish([]);
+        return;
+      }
+
+      const promptTexts = prompts.map(p => String(p.prompt || '').trim());
+      const hasOtpPrompt = promptTexts.some(text => /verification|code|otp|token|2fa|authenticator/i.test(text));
+      if (hasOtpPrompt) {
+        authHint = `服务器要求二次验证 (${promptTexts.join(' / ')})，请改用 SSH 私钥 (privateKey) 登录`;
+        finish([]);
+        conn.end();
+        return;
+      }
+
+      if (account.password === undefined || account.password === null || account.password === '') {
+        authHint = '服务器要求输入密码，但账号配置中未提供 password';
+        finish([]);
+        conn.end();
+        return;
+      }
+
+      if (passwordAttempts >= 1) {
+        authHint = '密码认证被拒绝，请检查账号、密码、panelnum 或账号状态';
+        finish([]);
+        conn.end();
+        return;
+      }
+
+      passwordAttempts += 1;
+      finish(prompts.map(() => String(account.password)));
+    });
+
+    conn.on('ready', () => {
+      const runCheck = usePty => {
+        const execCallback = (err, stream) => {
+          if (err) {
+            if (usePty) {
+              runCheck(false);
+              return;
+            }
+            finishError(new Error(`SSH 命令执行失败: ${err.message}`));
+            return;
+          }
+
+          let stdout = '';
+          let stderr = '';
+
+          stream.on('data', chunk => {
+            stdout += chunk.toString('utf-8');
+          });
+
+          stream.stderr.on('data', chunk => {
+            stderr += chunk.toString('utf-8');
+          });
+
+          stream.on('close', code => {
+            const out = stdout.trim();
+            const errOut = stderr.trim();
+            if (code === 0) {
+              finishSuccess({ host, port, output: out });
+            } else {
+              finishError(new Error(`远程命令退出码 ${code}${errOut ? `: ${errOut}` : ''}`));
+            }
+          });
+        };
+
+        if (usePty) {
+          conn.exec('whoami', { pty: true }, execCallback);
+        } else {
+          conn.exec('whoami', execCallback);
+        }
+      };
+
+      runCheck(true);
+    });
+
+    conn.on('error', err => {
+      finishError(err);
+    });
+
+    conn.on('close', () => {
+      if (!settled) {
+        finishError(new Error('SSH 连接在完成前已关闭'));
+      }
+    });
+
+    const connectConfig = {
+      host,
+      port,
+      username,
+      tryKeyboard: true,
+      readyTimeout: CONNECT_TIMEOUT_MS
+    };
+
+    if (account.privateKey) {
+      connectConfig.privateKey = account.privateKey;
+      if (account.passphrase) {
+        connectConfig.passphrase = String(account.passphrase);
+      }
+    }
+
+    if (account.password !== undefined && account.password !== null && account.password !== '') {
+      connectConfig.password = String(account.password);
+    }
+
+    conn.connect(connectConfig);
+  });
 }
 
 (async () => {
-  const accounts = getAccounts();
-  const primarySubmitSelector = 'form[data-login-form] button[type="submit"]';
-  const fallbackSubmitSelector = 'form[action="/login/"] button[type="submit"]';
+  let accounts;
+  try {
+    accounts = getAccounts();
+  } catch (error) {
+    console.error(`读取账号配置失败: ${error.message}`);
+    process.exitCode = 1;
+    return;
+  }
 
-  for (const account of accounts) {
-    const { username, password, panelnum } = account;
+  let successCount = 0;
+  let failCount = 0;
 
-    const browser = await puppeteer.launch({
-      headless: 'new',
-      args: ['--no-sandbox', '--disable-setuid-sandbox']
-    });
-
-    const page = await browser.newPage();
-    page.setDefaultTimeout(15000);
-    const url = `https://panel${panelnum}.serv00.com/login/?next=/`;
+  for (let i = 0; i < accounts.length; i += 1) {
+    const account = accounts[i];
+    const username = account?.username || `#${i + 1}`;
+    let hostLabel = '';
+    try {
+      hostLabel = resolveHost(account);
+    } catch {
+      hostLabel = `panel${account?.panelnum ?? '?'}`;
+    }
 
     try {
-      await page.goto(url, { waitUntil: 'domcontentloaded' });
-      await page.waitForSelector('#id_username', { visible: true });
-      await page.waitForSelector('#id_password', { visible: true });
-
-      await page.$eval('#id_username', input => { input.value = ''; });
-      await page.$eval('#id_password', input => { input.value = ''; });
-      await page.type('#id_username', username);
-      await page.type('#id_password', password);
-
-      let loginButton = await page.$(primarySubmitSelector);
-      if (!loginButton) {
-        loginButton = await page.$(fallbackSubmitSelector);
-      }
-      if (!loginButton) {
-        throw new Error(`无法找到登录按钮，当前 URL: ${page.url()}`);
-      }
-
-      await Promise.all([
-        page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => null),
-        loginButton.click()
-      ]);
-      await delayTime(1000);
-
-      const loginState = await page.evaluate(() => {
-        const errorText = Array
-          .from(document.querySelectorAll('.alert, .errorlist, .error, [role="alert"]'))
-          .map(node => node.textContent.trim())
-          .filter(Boolean)
-          .join(' | ');
-
-        return {
-          hasLogoutLink: document.querySelector('a[href="/logout/"], a[href*="/logout"]') !== null,
-          errorText,
-          currentUrl: window.location.href
-        };
-      });
-
-      if (loginState.hasLogoutLink) {
-        const nowUtc = formatToISO(new Date());
-        const nowBeijing = formatToISO(new Date(new Date().getTime() + 8 * 60 * 60 * 1000));
-        console.log(`账号 ${username} 于北京时间 ${nowBeijing}（UTC时间 ${nowUtc}）登录成功！`);
-      } else {
-        await saveDebugArtifacts(page, username);
-        console.error(`账号 ${username} 登录失败，请检查账号和密码。当前 URL: ${loginState.currentUrl}${loginState.errorText ? `，页面提示: ${loginState.errorText}` : ''}`);
-      }
+      const result = await loginViaSSH(account);
+      const now = new Date();
+      const nowUtc = formatToISO(now);
+      const nowBeijing = formatToISO(new Date(now.getTime() + 8 * 60 * 60 * 1000));
+      console.log(
+        `账号 ${username} (${result.host}:${result.port}) 于北京时间 ${nowBeijing}（UTC时间 ${nowUtc}）SSH 登录成功` +
+        `${result.output ? ` [whoami: ${result.output}]` : ''}！`
+      );
+      successCount += 1;
     } catch (error) {
-      await saveDebugArtifacts(page, username);
-      console.error(`账号 ${username} 登录时出现错误: ${error.message}，当前 URL: ${page.url()}`);
-    } finally {
-      await page.close();
-      await browser.close();
+      console.error(`账号 ${username} (${hostLabel}) SSH 登录失败: ${error.message}`);
+      failCount += 1;
+    }
 
-      const delay = Math.floor(Math.random() * 8000) + 1000;
+    if (i < accounts.length - 1) {
+      const delay = Math.floor(Math.random() * 4000) + 1000;
       await delayTime(delay);
     }
   }
 
-  console.log('所有账号登录完成！');
+  console.log(`所有账号处理完成！成功: ${successCount}，失败: ${failCount}`);
+
+  if (failCount > 0) {
+    process.exitCode = 1;
+  }
 })();
