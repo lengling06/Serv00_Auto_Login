@@ -3,13 +3,26 @@ const { Client } = require('ssh2');
 
 const CONNECT_TIMEOUT_MS = 20000;
 const OVERALL_TIMEOUT_MS = 30000;
+const TELEGRAM_TIMEOUT_MS = 15000;
+const TELEGRAM_MAX_LENGTH = 4000;
 
 function formatToISO(date) {
   return date.toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, '');
 }
 
+function getBeijingTimeString(date = new Date()) {
+  return formatToISO(new Date(date.getTime() + 8 * 60 * 60 * 1000));
+}
+
 function delayTime(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function escapeHtml(text) {
+  return String(text)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
 }
 
 function getAccounts() {
@@ -194,18 +207,88 @@ function loginViaSSH(account) {
   });
 }
 
+async function sendTelegramNotification(messageHtml) {
+  const token = process.env.TG_BOT_TOKEN?.trim();
+  const chatId = process.env.TG_CHAT_ID?.trim();
+
+  if (!token || !chatId) {
+    console.log('未配置 TG_BOT_TOKEN 或 TG_CHAT_ID，跳过 Telegram 通知。');
+    return;
+  }
+
+  const apiBase = (process.env.TG_API_BASE?.trim() || 'https://api.telegram.org').replace(/\/+$/, '');
+  const endpoint = `${apiBase}/bot${token}/sendMessage`;
+  const text = messageHtml.length > TELEGRAM_MAX_LENGTH
+    ? `${messageHtml.slice(0, TELEGRAM_MAX_LENGTH - 20)}\n...（内容过长已截断）`
+    : messageHtml;
+
+  try {
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text,
+        parse_mode: 'HTML',
+        disable_web_page_preview: true
+      }),
+      signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS)
+    });
+
+    const body = await response.json().catch(() => null);
+    if (!response.ok || !body?.ok) {
+      const reason = body?.description || `HTTP ${response.status}`;
+      console.error(`Telegram 通知发送失败: ${reason}`);
+      return;
+    }
+
+    console.log('Telegram 通知发送成功！');
+  } catch (error) {
+    console.error(`Telegram 通知发送异常: ${error.message}`);
+  }
+}
+
+function buildTelegramReport(results, successCount, failCount) {
+  const total = results.length;
+  const header = failCount === 0
+    ? `✅ <b>Serv00 自动登录成功（${successCount}/${total}）</b>`
+    : `❌ <b>Serv00 自动登录异常（成功 ${successCount} / 失败 ${failCount}）</b>`;
+
+  const lines = [
+    header,
+    `时间（北京）：<code>${escapeHtml(getBeijingTimeString())}</code>`,
+    ''
+  ];
+
+  results.forEach((item, index) => {
+    const icon = item.ok ? '✅' : '❌';
+    const base = `${index + 1}. ${icon} <b>${escapeHtml(item.username)}</b> (<code>${escapeHtml(item.host)}</code>)`;
+    if (item.ok) {
+      lines.push(base);
+    } else {
+      lines.push(`${base}\n   ↳ ${escapeHtml(item.error)}`);
+    }
+  });
+
+  return lines.join('\n');
+}
+
 (async () => {
   let accounts;
   try {
     accounts = getAccounts();
   } catch (error) {
     console.error(`读取账号配置失败: ${error.message}`);
+    await sendTelegramNotification(
+      `❌ <b>Serv00 自动登录失败</b>\n时间（北京）：<code>${escapeHtml(getBeijingTimeString())}</code>\n原因：读取账号配置失败（${escapeHtml(error.message)}）`
+    );
     process.exitCode = 1;
     return;
   }
 
   let successCount = 0;
   let failCount = 0;
+  const results = [];
 
   for (let i = 0; i < accounts.length; i += 1) {
     const account = accounts[i];
@@ -221,15 +304,17 @@ function loginViaSSH(account) {
       const result = await loginViaSSH(account);
       const now = new Date();
       const nowUtc = formatToISO(now);
-      const nowBeijing = formatToISO(new Date(now.getTime() + 8 * 60 * 60 * 1000));
+      const nowBeijing = getBeijingTimeString(now);
       console.log(
         `账号 ${username} (${result.host}:${result.port}) 于北京时间 ${nowBeijing}（UTC时间 ${nowUtc}）SSH 登录成功` +
         `${result.output ? ` [whoami: ${result.output}]` : ''}！`
       );
       successCount += 1;
+      results.push({ ok: true, username, host: result.host });
     } catch (error) {
       console.error(`账号 ${username} (${hostLabel}) SSH 登录失败: ${error.message}`);
       failCount += 1;
+      results.push({ ok: false, username, host: hostLabel, error: error.message });
     }
 
     if (i < accounts.length - 1) {
@@ -239,6 +324,8 @@ function loginViaSSH(account) {
   }
 
   console.log(`所有账号处理完成！成功: ${successCount}，失败: ${failCount}`);
+
+  await sendTelegramNotification(buildTelegramReport(results, successCount, failCount));
 
   if (failCount > 0) {
     process.exitCode = 1;
